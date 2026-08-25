@@ -18,6 +18,28 @@ export const signup = async (req, res) => {
       return res.status(400).json({ success: false, message: 'All fields required' });
 
     const SuperAdmin = getSuperAdminModel();
+
+    // Bootstrap guard: the FIRST super admin can be created openly (initial
+    // setup). Once one exists, creating additional super admins requires an
+    // authenticated super admin — otherwise anyone could seize root access.
+    const superAdminCount = await SuperAdmin.estimatedDocumentCount();
+    if (superAdminCount > 0) {
+      let requester = null;
+      try {
+        const authHeader = req.headers['authorization'] || '';
+        const bearer = authHeader.startsWith('Bearer ') ? authHeader.substring(7).trim() : null;
+        const token = bearer || req.cookies?.token;
+        if (token) requester = jwt.verify(token, JWT_SECRET);
+      } catch { /* invalid token → treated as unauthenticated */ }
+
+      if (!requester || requester.role !== 'superadmin') {
+        return res.status(403).json({
+          success: false,
+          message: 'A super admin already exists. Only an authenticated super admin can create another.',
+        });
+      }
+    }
+
     const exists = await SuperAdmin.findOne({ email: email.toLowerCase() });
     if (exists) return res.status(409).json({ success: false, message: 'Email already exists' });
 

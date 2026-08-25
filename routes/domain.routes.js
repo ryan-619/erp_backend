@@ -1,6 +1,7 @@
 import express from 'express';
 import { getCentralDB } from '../config/centralDB.js';
 import { schoolSchema } from '../models/centralModels.js';
+import { authMiddleware, superAdminOnly } from '../middleware/authMiddleware.js';
 
 const router = express.Router();
 
@@ -15,7 +16,7 @@ router.get('/domain', async (req, res) => {
   } catch (err) { res.status(500).json({ success: false, message: err.message }); }
 });
 
-router.get('/domains', async (req, res) => {
+router.get('/domains', authMiddleware, superAdminOnly, async (req, res) => {
   try {
     const db = getCentralDB();
     const School = db.model('School', schoolSchema);

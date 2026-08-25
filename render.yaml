@@ -1,0 +1,37 @@
+# Render Infrastructure-as-Code for the School ERP backend.
+# Deploy: push this repo to GitHub → Render → New → Blueprint → pick this file.
+# Secrets (sync:false) are entered by YOU in the Render dashboard — never committed.
+services:
+  - type: web
+    name: school-erp-backend
+    runtime: node
+    plan: free            # bump to 'starter' for always-on (free tier sleeps)
+    rootDir: erp_backend
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: 10000        # Render sets PORT; index.js reads process.env.PORT
+      - key: CENTRAL_MONGO_URI
+        sync: false         # ← paste your Atlas central DB URI in the dashboard
+      - key: TENANT_MONGO_URI
+        sync: false         # ← paste your Atlas tenant DB URI in the dashboard
+      - key: DEFAULT_SCHOOL_DOMAIN
+        sync: false         # ← set to THIS service's host, e.g. school-erp-backend.onrender.com
+      - key: JWT_SECRET
+        generateValue: true # Render generates a strong secret
+      - key: JWT_EXPIRES_IN
+        value: 7d
+      - key: BCRYPT_ROUNDS
+        value: "10"
+      - key: ALLOWED_ORIGINS
+        sync: false         # ← your Vercel frontend origin, e.g. https://school-erp.vercel.app
+      - key: CLOUD_NAME
+        sync: false
+      - key: API_KEY
+        sync: false
+      - key: API_SECRET
+        sync: false
