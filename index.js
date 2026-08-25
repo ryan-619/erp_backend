@@ -12,6 +12,7 @@ import domainRoutes from './routes/domain.routes.js';
 import schoolRoutes from './routes/school.routes.js';
 import collegeRoutes from './routes/college.routes.js';
 import usersRoutes from './routes/users.routes.js';
+import dashboardRoutes from './routes/dashboardRoutes/dashboardRoutes.js';
 import studentRoutes from './routes/student.routes.js';
 import studentDetailsRoutes from './routes/studentInformationRoutes/studentRoutes.js';
 import bulkDeleteRoutes from './routes/studentInformationRoutes/bulkDeleteRoutes.js';
@@ -154,8 +155,6 @@ const corsOptions = {
 };
 
 app.use(cors(corsOptions));
-
-app.use(cors(corsOptions));
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 app.use(cookieParser());
@@ -170,7 +169,10 @@ app.use('/api/college', tenantResolver, authMiddleware, collegeRoutes);
 app.use('/users', tenantResolver, usersRoutes);
 
 
-const TR = [tenantResolver, authMiddleware]; 
+const TR = [tenantResolver, authMiddleware];
+
+// Dashboard
+app.use('/api/dashboard',                    ...TR, dashboardRoutes);
 
 // Students
 app.use('/api',                              tenantResolver, authMiddleware, studentRoutes);
