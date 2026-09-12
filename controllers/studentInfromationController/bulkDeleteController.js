@@ -9,7 +9,12 @@ export const bulkDelete = async (req, res) => {
     const db = req.tenant.db;
     let Student;
     try { Student = db.model('Student'); } catch { Student = db.model('Student', studentSchema); }
-    const result = await Student.deleteMany({ _id: { $in: ids } });
-    res.json({ success: true, message: `${result.deletedCount} students deleted` });
+    // Soft delete — recoverable, keeps fee/exam/attendance history intact.
+    const result = await Student.updateMany(
+      { _id: { $in: ids }, deleted_at: null },
+      { $set: { deleted_at: new Date() } },
+      { strict: false }
+    );
+    res.json({ success: true, message: `${result.modifiedCount} students deleted` });
   } catch (err) { res.status(500).json({ success: false, message: err.message }); }
 };

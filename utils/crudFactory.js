@@ -3,7 +3,7 @@ export const crudFactory = (schema, modelName) => {
     try {
       return db.model(modelName);
     } catch {
-      schema.set('autoIndex', true);
+      schema.set('autoIndex', true); // keep on so newly-added indexes build on the live DB
       return db.model(modelName, schema);
     }
   };
@@ -113,12 +113,31 @@ export const crudFactory = (schema, modelName) => {
       try {
         const Model = getModel(req.tenant.db);
         const page  = Math.max(1, parseInt(req.query.page)  || 1);
-        const limit = Math.min(100, Math.max(1, parseInt(req.query.limit) || 25));
+        // Cap raised to 500 so callers can pull a full class/section in one bulk fetch.
+        const limit = Math.min(500, Math.max(1, parseInt(req.query.limit) || 25));
         const skip  = (page - 1) * limit;
 
+        // Generic bulk filtering: any query param that matches a real schema
+        // field is applied as an equality filter (Mongoose casts strings to the
+        // field's type). Control params are ignored. This gives every list
+        // endpoint filter-by-field for free, e.g. /students?class_name=Class 1&section=A
+        const RESERVED = new Set(['page', 'limit', 'sort', 'order', 'search']);
+        const filter = {};
+        for (const [key, val] of Object.entries(req.query)) {
+          if (RESERVED.has(key) || val === undefined || val === '') continue;
+          if (schema.path(key)) filter[key] = val;
+        }
+        // Hide soft-deleted records ({deleted_at:null} matches null AND missing).
+        filter.deleted_at = null;
+
+        // A route may attach a mandatory scope (see scopeToOwnRecord in
+        // middleware/authMiddleware.js). It is applied LAST so a caller
+        // cannot widen it back out with a query parameter.
+        if (req.scopeFilter) Object.assign(filter, req.scopeFilter);
+
         const [total, data] = await Promise.all([
-          Model.countDocuments(),
-          Model.find().sort({ createdAt: -1 }).skip(skip).limit(limit)
+          Model.countDocuments(filter),
+          Model.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit)
         ]);
 
         const totalPages = Math.ceil(total / limit);
@@ -143,7 +162,9 @@ export const crudFactory = (schema, modelName) => {
     getById: async (req, res) => {
       try {
         const Model = getModel(req.tenant.db);
-        const data  = await Model.findById(req.params.id);
+        // Filter deleted_at at the DB level — deleted_at isn't in most schemas,
+        // so a post-fetch check on the hydrated doc would be stripped away.
+        const data  = await Model.findOne({ _id: req.params.id, deleted_at: null });
         if (!data) return res.status(404).json({ success: false, message: `${modelName} not found` });
         res.json({ success: true, data });
       } catch (err) {
@@ -232,7 +253,16 @@ export const crudFactory = (schema, modelName) => {
     delete: async (req, res) => {
       try {
         const Model = getModel(req.tenant.db);
-        const data  = await Model.findByIdAndDelete(req.params.id);
+        // Soft delete: stamp deleted_at instead of physically removing the
+        // record, so students/staff/fees/results are recoverable and their
+        // child records aren't orphaned. getAll/getById filter these out.
+        // strict:false lets us set the field even on schemas that don't
+        // declare it, keeping this generic across every module.
+        const data = await Model.findOneAndUpdate(
+          { _id: req.params.id, deleted_at: null },
+          { $set: { deleted_at: new Date() } },
+          { new: true, strict: false }
+        );
         if (!data) return res.status(404).json({ success: false, message: `${modelName} not found` });
         res.json({ success: true, message: `${modelName} deleted successfully` });
       } catch (err) {

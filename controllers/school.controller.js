@@ -122,9 +122,17 @@ export const updateSchool = async (req, res) => {
 export const deleteSchool = async (req, res) => {
   try {
     const School = getSchoolModel();
-    const school = await School.findByIdAndDelete(req.params.id);
+    // Never hard-delete a tenant: the row holds mongo_uri, so removing it makes
+    // the whole school's database unreachable/unrecoverable. Suspend instead
+    // (schema status enum already includes 'suspended'); tenantResolver only
+    // resolves status:'active' schools, so this immediately disables access.
+    const school = await School.findByIdAndUpdate(
+      req.params.id,
+      { status: 'suspended' },
+      { new: true }
+    );
     if (!school) return res.status(404).json({ success: false, message: 'School not found' });
-    res.json({ success: true, message: 'School deleted successfully' });
+    res.json({ success: true, message: 'School suspended (data preserved)' });
   } catch (err) { res.status(500).json({ success: false, message: err.message }); }
 };
 

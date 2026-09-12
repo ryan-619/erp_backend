@@ -41,8 +41,12 @@ export const staffAttendanceSchema = new mongoose.Schema({
   date: Date,
   in_time: String,
   out_time: String,
-  status: { type: String, enum: ['present', 'absent', 'late', 'half-day'] },
+  status: { type: String, enum: ['present', 'absent', 'late', 'excused', 'half-day', 'leave'] },
+  marked_by: String,
 }, { timestamps: true });
+
+// One authoritative record per staff per day → idempotent roster save.
+staffAttendanceSchema.index({ staff_id: 1, date: 1 }, { unique: true, name: 'unique_staff_attendance_per_day' });
 
 export const payrollSchema = new mongoose.Schema({
   staff_id: { type: mongoose.Schema.Types.ObjectId, ref: 'Staff' },
