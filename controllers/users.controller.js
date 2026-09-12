@@ -71,7 +71,10 @@ export const loginStaff = async (req, res) => {
     if (!email || !password)
       return res.status(400).json({ success: false, message: 'Email and password required' });
     const Staff = getStaffModel(req.tenant.db);
-    const staff = await Staff.findOne({ email: email.toLowerCase() });
+    // A removed (soft-deleted) or disabled record must not be able to sign
+    // in. Without `deleted_at: null` a pupil who has left the school — or a
+    // teacher who has — keeps working portal access indefinitely.
+    const staff = await Staff.findOne({ email: email.toLowerCase(), deleted_at: null });
     if (!staff || !(await bcrypt.compare(password, staff.password)))
       return res.status(401).json({ success: false, message: 'Invalid credentials' });
     const token = sign({ id: staff._id, email: staff.email, role: 'staff', schoolId: req.tenant.id });
@@ -102,7 +105,10 @@ export const loginStudent = async (req, res) => {
     if (!email || !password)
       return res.status(400).json({ success: false, message: 'Email and password required' });
     const Student = getStudentModel(req.tenant.db);
-    const student = await Student.findOne({ email: email.toLowerCase() });
+    // A removed (soft-deleted) or disabled record must not be able to sign
+    // in. Without `deleted_at: null` a pupil who has left the school — or a
+    // teacher who has — keeps working portal access indefinitely.
+    const student = await Student.findOne({ email: email.toLowerCase(), deleted_at: null, status: { $ne: 'disabled' } });
     if (!student || !(await bcrypt.compare(password, student.password)))
       return res.status(401).json({ success: false, message: 'Invalid credentials' });
     const token = sign({ id: student._id, email: student.email, role: 'student', schoolId: req.tenant.id });
@@ -110,6 +116,18 @@ export const loginStudent = async (req, res) => {
     res.json({ success: true, data: { id: student._id, name: student.name, email: student.email, role: 'student', token } });
   } catch (err) { res.status(500).json({ success: false, message: err.message }); }
 };
+
+// Real logout: clear the httpOnly cookie the login set. Without this the
+// server-side session survived "logout" (the frontend only cleared local state).
+const clearAuthCookie = (res, name) => res.clearCookie(name, {
+  httpOnly: true,
+  secure: process.env.NODE_ENV === 'production',
+  sameSite: 'Strict',
+});
+export const logoutAdmin = (req, res) => { clearAuthCookie(res, 'adminToken'); res.json({ success: true, message: 'Logged out' }); };
+export const logoutStaff = (req, res) => { clearAuthCookie(res, 'staffToken'); res.json({ success: true, message: 'Logged out' }); };
+export const logoutStudent = (req, res) => { clearAuthCookie(res, 'studentToken'); res.json({ success: true, message: 'Logged out' }); };
+export const logoutParent = (req, res) => { clearAuthCookie(res, 'parentToken'); res.json({ success: true, message: 'Logged out' }); };
 
 export const signupParent = async (req, res) => {
   res.status(201).json({ success: true, message: 'Parent registered (extend with parent schema if needed)' });

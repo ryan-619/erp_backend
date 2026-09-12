@@ -1,21 +1,25 @@
 import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
+import helmet from 'helmet';
+import rateLimit from 'express-rate-limit';
 import dotenv from 'dotenv';
 import cookieParser from 'cookie-parser';
 import { connectCentralDB } from './config/centralDB.js';
 import { cloudinaryConnect } from './config/cloudinary.js';
 import { tenantResolver } from './middleware/tenantResolver.js';
-import { authMiddleware } from './middleware/authMiddleware.js';
+import { authMiddleware, writeGuard, requireRole } from './middleware/authMiddleware.js';
 import authRoutes from './routes/authRoutes.js';
 import domainRoutes from './routes/domain.routes.js';
 import schoolRoutes from './routes/school.routes.js';
 import collegeRoutes from './routes/college.routes.js';
 import usersRoutes from './routes/users.routes.js';
 import dashboardRoutes from './routes/dashboardRoutes/dashboardRoutes.js';
+import reportsRoutes from './routes/reportsRoutes/reportsRoutes.js';
 import studentRoutes from './routes/student.routes.js';
 import studentDetailsRoutes from './routes/studentInformationRoutes/studentRoutes.js';
 import bulkDeleteRoutes from './routes/studentInformationRoutes/bulkDeleteRoutes.js';
+import studentImportRoutes from './routes/studentInformationRoutes/importRoutes.js';
 import disabledStudentRoutes from './routes/studentInformationRoutes/disabledStudentRoutes.js';
 import disableReasonRoutes from './routes/studentInformationRoutes/disableReasonRoutes.js';
 import multiClassStudentRoutes from './routes/studentInformationRoutes/multiClassStudentRoutes.js';
@@ -31,6 +35,7 @@ import classTimetableRoutes from './routes/academicRoutes/classTimetableRoutes.j
 import teachersTimetableRoutes from './routes/academicRoutes/teachersTimetableRoutes.js';
 import promoteStudentsRoutes from './routes/academicRoutes/promoteStudentsRoutes.js';
 import studentAttendanceRoutes from './routes/attandanceRoutes/studentAttendanceRoutes.js';
+import attendanceRosterRoutes from './routes/attandanceRoutes/rosterRoutes.js';
 import approveLeaveRoutes from './routes/attandanceRoutes/approveLeaveRoutes.js';
 import attendanceByDateRoutes from './routes/attandanceRoutes/attendanceByDateRoutes.js';
 import feesTypeRoutes from './routes/paymentRoutes/feesTypeRoutes.js';
@@ -45,6 +50,7 @@ import searchDueFeesRoutes from './routes/paymentRoutes/searchDueFeesRoutes.js';
 import searchFeesPaymentRoutes from './routes/paymentRoutes/searchFeesPaymentRoutes.js';
 import examGroupRoutes from './routes/examinationRoutes/examGroupRoutes.js';
 import examScheduleRoutes from './routes/examinationRoutes/examScheduleRoutes.js';
+import marksRosterRoutes from './routes/examinationRoutes/marksRosterRoutes.js';
 import examResultRoutes from './routes/examinationRoutes/examResultRoutes.js';
 import marksGradeRoutes from './routes/examinationRoutes/marksGradeRoutes.js';
 import marksDivisionRoutes from './routes/examinationRoutes/marksDivisionRoutes.js';
@@ -59,6 +65,7 @@ import leaveTypeRoutes from './routes/hrRoutes/leaveTypeRoutes.js';
 import applyLeaveRoutes from './routes/hrRoutes/applyLeaveRoutes.js';
 import approveLeaveRequestRoutes from './routes/hrRoutes/approveLeaveRequestRoutes.js';
 import staffAttendanceRoutes from './routes/hrRoutes/staffAttendanceRoutes.js';
+import staffAttendanceRosterRoutes from './routes/hrRoutes/staffRosterRoutes.js';
 import payrollRoutes from './routes/hrRoutes/payrollRoutes.js';
 import teachersRatingRoutes from './routes/hrRoutes/teachersRatingRoutes.js';
 import disabledStaffRoutes from './routes/hrRoutes/disabledStaffRoutes.js';
@@ -154,30 +161,67 @@ const corsOptions = {
   ],
 };
 
+// Security headers on every response.
+app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
+
 app.use(cors(corsOptions));
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 app.use(cookieParser());
 
+// Rate limiting: a generous global cap, plus a strict cap on auth endpoints
+// to blunt credential-stuffing / brute force.
+const apiLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 1000, standardHeaders: true, legacyHeaders: false });
+const authLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, max: 30, standardHeaders: true, legacyHeaders: false,
+  message: { success: false, message: 'Too many attempts — please try again later.' },
+});
+app.use('/api', apiLimiter);
+app.use('/users', apiLimiter);
+
 app.get('/health', (req, res) => res.json({ success: true, message: 'Server running', db: 'MongoDB', timestamp: new Date() }));
 
+// Ensure the central DB is connected before any data route runs. Placed AFTER
+// cors + /health so preflight/CORS headers are always set and health checks
+// work without a DB. On serverless the connection is cached (see centralDB.js).
+app.use(async (req, res, next) => {
+  try {
+    await connectCentralDB();
+    next();
+  } catch (err) {
+    res.status(503).json({ success: false, message: 'Database unavailable — please try again shortly.' });
+  }
+});
 
-app.use('/api/auth', authRoutes);
+
+app.use('/api/auth', authLimiter, authRoutes);
 app.use('/api', domainRoutes);
 app.use('/api', schoolRoutes);
-app.use('/api/college', tenantResolver, authMiddleware, collegeRoutes);
-app.use('/users', tenantResolver, usersRoutes);
+app.use('/api/college', tenantResolver, authMiddleware, writeGuard(['admin', 'superadmin']), collegeRoutes);
+app.use('/users', authLimiter, tenantResolver, usersRoutes);
 
 
-const TR = [tenantResolver, authMiddleware];
+// Role-scoped middleware stacks. writeGuard only enforces on mutations
+// (POST/PUT/PATCH/DELETE) — reads stay open to any authenticated user.
+//   TR       → operational modules: staff/admin/superadmin may write.
+//   TR_ADMIN → config/management modules: admin/superadmin only may write.
+const TR = [tenantResolver, authMiddleware, writeGuard(['staff', 'admin', 'superadmin'])];
+const TR_ADMIN = [tenantResolver, authMiddleware, writeGuard(['admin', 'superadmin'])];
+// Sensitive modules: restrict READS too (writeGuard only guards mutations).
+//   TR_HR      → HR data hidden from students/parents entirely.
+//   TR_PAYROLL → salary data is admin-only, reads included.
+const TR_HR      = [tenantResolver, authMiddleware, requireRole('staff', 'admin', 'superadmin')];
+const TR_PAYROLL = [tenantResolver, authMiddleware, requireRole('admin', 'superadmin')];
 
 // Dashboard
 app.use('/api/dashboard',                    ...TR, dashboardRoutes);
+app.use('/api/reports',                     ...TR, reportsRoutes);
 
 // Students
-app.use('/api',                              tenantResolver, authMiddleware, studentRoutes);
+app.use('/api',                              ...TR, studentRoutes);
 app.use('/api/student/details',              ...TR, studentDetailsRoutes);
 app.use('/api/student/bulk-delete',          ...TR, bulkDeleteRoutes);
+app.use('/api/student/import',               ...TR, studentImportRoutes);
 app.use('/api/student/disabled',             ...TR, disabledStudentRoutes);
 app.use('/api/student/disable-reason',       ...TR, disableReasonRoutes);
 app.use('/api/student/multi-class',          ...TR, multiClassStudentRoutes);
@@ -186,6 +230,7 @@ app.use('/api/student/category',             ...TR, studentCategoryRoutes);
 app.use('/api/student/house',                ...TR, studentHouseRoutes);
 
 // Attendance
+app.use('/api/attendance/roster',            ...TR, attendanceRosterRoutes);
 app.use('/api/attendance/student',           ...TR, studentAttendanceRoutes);
 app.use('/api/attendance/approve-leave',     ...TR, approveLeaveRoutes);
 app.use('/api/attendance/by-date',           ...TR, attendanceByDateRoutes);
@@ -201,18 +246,19 @@ app.use('/api/academic/teacher-timetable',   ...TR, teachersTimetableRoutes);
 app.use('/api/academic/promote-students',    ...TR, promoteStudentsRoutes);
 
 // Fees
-app.use('/api/fees/type',                    ...TR, feesTypeRoutes);
-app.use('/api/fees/group',                   ...TR, feesGroupRoutes);
-app.use('/api/fees/master',                  ...TR, feesMasterRoutes);
+app.use('/api/fees/type',                    ...TR_ADMIN, feesTypeRoutes);
+app.use('/api/fees/group',                   ...TR_ADMIN, feesGroupRoutes);
+app.use('/api/fees/master',                  ...TR_ADMIN, feesMasterRoutes);
 app.use('/api/fees/collect',                 ...TR, collectFeesRoutes);
-app.use('/api/fees/discount',                ...TR, feesDiscountRoutes);
-app.use('/api/fees/carry-forward',           ...TR, feesCarryForwardRoutes);
+app.use('/api/fees/discount',                ...TR_ADMIN, feesDiscountRoutes);
+app.use('/api/fees/carry-forward',           ...TR_ADMIN, feesCarryForwardRoutes);
 app.use('/api/fees/reminder',                ...TR, feesReminderRoutes);
 app.use('/api/fees/offline-payment',         ...TR, offlineBankPaymentRoutes);
 app.use('/api/fees/search-due',              ...TR, searchDueFeesRoutes);
 app.use('/api/fees/search-payment',          ...TR, searchFeesPaymentRoutes);
 
 // Examination
+app.use('/api/exam/marks-roster',            ...TR, marksRosterRoutes);
 app.use('/api/exam/group',                   ...TR, examGroupRoutes);
 app.use('/api/exam/schedule',                ...TR, examScheduleRoutes);
 app.use('/api/exam/result',                  ...TR, examResultRoutes);
@@ -224,16 +270,17 @@ app.use('/api/exam/print-marksheet',         ...TR, printMarksheetRoutes);
 app.use('/api/exam/print-admit-card',        ...TR, printAdmitCardRoutes);
 
 // HR
-app.use('/api/hr/staff-directory',           ...TR, staffDirectoryRoutes);
+app.use('/api/hr/staff-directory',           ...TR_HR, staffDirectoryRoutes);
 app.use('/api/hr/department',                ...TR, departmentRoutes);
 app.use('/api/hr/designation',               ...TR, designationRoutes);
 app.use('/api/hr/leave-type',                ...TR, leaveTypeRoutes);
 app.use('/api/hr/apply-leave',               ...TR, applyLeaveRoutes);
 app.use('/api/hr/approve-leave',             ...TR, approveLeaveRequestRoutes);
+app.use('/api/hr/staff-attendance-roster',   ...TR, staffAttendanceRosterRoutes);
 app.use('/api/hr/staff-attendance',          ...TR, staffAttendanceRoutes);
-app.use('/api/hr/payroll',                   ...TR, payrollRoutes);
-app.use('/api/hr/teachers-rating',           ...TR, teachersRatingRoutes);
-app.use('/api/hr/disabled-staff',            ...TR, disabledStaffRoutes);
+app.use('/api/hr/payroll',                   ...TR_PAYROLL, payrollRoutes);
+app.use('/api/hr/teachers-rating',           ...TR_HR, teachersRatingRoutes);
+app.use('/api/hr/disabled-staff',            ...TR_HR, disabledStaffRoutes);
 
 // Library
 app.use('/api/library/book-list',            ...TR, bookListRoutes);
@@ -288,10 +335,10 @@ app.use('/api/office/postal-receive',        ...TR, postalReceiveRoutes);
 app.use('/api/office/setup',                 ...TR, setupFrontOfficeRoutes);
 
 // Income & Expenses
-app.use('/api/income/head',                  ...TR, incomeHeadRoutes);
+app.use('/api/income/head',                  ...TR_ADMIN, incomeHeadRoutes);
 app.use('/api/income/add',                   ...TR, addIncomeRoutes);
 app.use('/api/income/search',                ...TR, searchIncomeRoutes);
-app.use('/api/expenses/head',                ...TR, expenseHeadRoutes);
+app.use('/api/expenses/head',                ...TR_ADMIN, expenseHeadRoutes);
 app.use('/api/expenses/add',                 ...TR, addExpenseRoutes);
 app.use('/api/expenses/search',              ...TR, searchExpenseRoutes);
 
@@ -322,24 +369,32 @@ app.use('/api/download/upload-share-content',...TR, uploadShareContentRoutes);
 app.use('/api/download/content-share-list',  ...TR, contentShareListRoutes);
 app.use('/api/download/video-tutorial',      ...TR, videoTutorialRoutes);
 
-// Settings
-app.use('/api/settings',                     ...TR, settingsRoutes);
-app.use('/api/session',                      ...TR, sessionRoutes);
-app.use('/api/role-permission',              ...TR, rolePermissionRoutes);
-app.use('/api/modules',                      ...TR, moduleRoutes);
-app.use('/api/notification',                 ...TR, notificationRoutes);
-app.use('/api/sms',                          ...TR, smsRoutes);
-app.use('/api/payment',                      ...TR, paymentSettingsRoutes);
-app.use('/api/currency',                     ...TR, currencyRoutes);
-app.use('/api/language',                     ...TR, languageRoutes);
-app.use('/api/captcha',                      ...TR, captchaRoutes);
-app.use('/api/file-settings',                ...TR, fileTypeRoutes);
-app.use('/api/custom-fields',                ...TR, customFieldRoutes);
-app.use('/api/system-fields',                ...TR, systemFieldRoutes);
-app.use('/api/users',                        ...TR, userSettingsRoutes);
-app.use('/api/front-cms',                    ...TR, frontCmsSettingRoutes);
+// Settings & management — writes restricted to admin/superadmin (reads open).
+app.use('/api/settings',                     ...TR_ADMIN, settingsRoutes);
+app.use('/api/session',                      ...TR_ADMIN, sessionRoutes);
+app.use('/api/role-permission',              ...TR_ADMIN, rolePermissionRoutes);
+app.use('/api/modules',                      ...TR_ADMIN, moduleRoutes);
+app.use('/api/notification',                 ...TR_ADMIN, notificationRoutes);
+app.use('/api/sms',                          ...TR_ADMIN, smsRoutes);
+app.use('/api/payment',                      ...TR_ADMIN, paymentSettingsRoutes);
+app.use('/api/currency',                     ...TR_ADMIN, currencyRoutes);
+app.use('/api/language',                     ...TR_ADMIN, languageRoutes);
+app.use('/api/captcha',                      ...TR_ADMIN, captchaRoutes);
+app.use('/api/file-settings',                ...TR_ADMIN, fileTypeRoutes);
+app.use('/api/custom-fields',                ...TR_ADMIN, customFieldRoutes);
+app.use('/api/system-fields',                ...TR_ADMIN, systemFieldRoutes);
+app.use('/api/users',                        ...TR_ADMIN, userSettingsRoutes);
+app.use('/api/front-cms',                    ...TR_ADMIN, frontCmsSettingRoutes);
 
 app.use((err, req, res, next) => {
+  // Malformed JSON in the request body → client error, not a 500.
+  if (err.type === 'entity.parse.failed' || (err instanceof SyntaxError && 'body' in err)) {
+    return res.status(400).json({ success: false, message: 'Invalid JSON in request body' });
+  }
+  // Payload too large.
+  if (err.type === 'entity.too.large') {
+    return res.status(413).json({ success: false, message: 'Request payload too large' });
+  }
   console.error('Error:', err);
   res.status(500).json({
     success: false,
@@ -366,12 +421,16 @@ const startServer = async () => {
   }
 };
 
-startServer();
+// Only run a long-lived listener off-Vercel. On Vercel the app is exported and
+// driven by the serverless function in api/index.js.
+if (!process.env.VERCEL) {
+  startServer();
 
-process.on('SIGTERM', async () => {
-  const { closeTenantConnections } = await import('./config/tenantDB.js');
-  await closeTenantConnections();
-  process.exit(0);
-});
+  process.on('SIGTERM', async () => {
+    const { closeTenantConnections } = await import('./config/tenantDB.js');
+    await closeTenantConnections();
+    process.exit(0);
+  });
+}
 
 export default app;

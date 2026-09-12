@@ -20,6 +20,11 @@ const model = (db, name, schema) => {
   catch { return db.model(name, schema); }
 };
 
+// Soft-deleted rows carry a `deleted_at` date (see utils/crudFactory.js).
+// Equality against null matches both null and a missing field, so this is
+// the one filter every read in this file has to carry.
+const LIVE = { deleted_at: null };
+
 export const getSummary = async (req, res) => {
   try {
     const db = req.tenant.db;
@@ -40,22 +45,28 @@ export const getSummary = async (req, res) => {
       byGenderRaw,
       recentStudents,
     ] = await Promise.all([
-      Student.estimatedDocumentCount(),
-      Staff.estimatedDocumentCount(),
-      Class.estimatedDocumentCount(),
-      Section.estimatedDocumentCount(),
-      Subject.estimatedDocumentCount(),
-      Student.countDocuments({ status: 'active' }),
+      // Every count here must exclude soft-deleted rows, so estimated
+      // counts (which read collection metadata and cannot filter) are out:
+      // a deleted student would otherwise keep inflating the headline
+      // figures forever. `deleted_at: null` matches null AND missing.
+      Student.countDocuments(LIVE),
+      Staff.countDocuments(LIVE),
+      Class.countDocuments(LIVE),
+      Section.countDocuments(LIVE),
+      Subject.countDocuments(LIVE),
+      Student.countDocuments({ ...LIVE, status: 'active' }),
       Student.aggregate([
+        { $match: LIVE },
         { $group: { _id: { $ifNull: ['$class_name', 'Unassigned'] }, value: { $sum: 1 } } },
         { $sort: { value: -1 } },
         { $limit: 8 },
       ]),
       Student.aggregate([
+        { $match: LIVE },
         { $group: { _id: { $ifNull: ['$gender', 'Unspecified'] }, value: { $sum: 1 } } },
         { $sort: { value: -1 } },
       ]),
-      Student.find().sort({ createdAt: -1 }).limit(5).select('name class_name roll_number createdAt'),
+      Student.find(LIVE).sort({ createdAt: -1 }).limit(5).select('name class_name roll_number createdAt'),
     ]);
 
     const chartColors = ['chart-1', 'chart-2', 'chart-3', 'chart-4', 'chart-5'];

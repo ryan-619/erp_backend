@@ -15,7 +15,20 @@ export const tenantResolver = async (req, res, next) => {
       ? (process.env.DEFAULT_SCHOOL_DOMAIN || 'localhost')
       : host;
 
-    const school = await School.findOne({ domain, status: 'active' });
+    // Resolve by the request host first. For a single-school deployment the
+    // public host (e.g. a Vercel domain) won't match a seeded domain, so fall
+    // back to DEFAULT_SCHOOL_DOMAIN when set — one school, any host.
+    let school = await School.findOne({ domain, status: 'active' });
+    if (!school && process.env.DEFAULT_SCHOOL_DOMAIN) {
+      school = await School.findOne({ domain: process.env.DEFAULT_SCHOOL_DOMAIN, status: 'active' });
+    }
+    // Single-school deployment convenience: if nothing matched the host or the
+    // default domain but exactly one active school exists, use it. Makes a
+    // one-school Vercel deploy work regardless of which domain was seeded.
+    if (!school) {
+      const activeCount = await School.countDocuments({ status: 'active' });
+      if (activeCount === 1) school = await School.findOne({ status: 'active' });
+    }
 
     if (!school) {
       return res.status(404).json({
